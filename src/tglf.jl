@@ -10,26 +10,48 @@ function Base.show(io::IO, ::MIME"text/plain", input_tglf::InputTGLF)
 end
 
 """
-    InputTGLF(dd::IMAS.dd, rho::AbstractVector{Float64}, sat::Symbol=:sat0, electromagnetic::Bool=false, lump_ions::Bool=true)
+    tglf_parallel_flow(w0, rmin, Rmaj, gridpoint_cp, c_s, a, sign_it)
 
-Evaluate TGLF input parameters at given radii
+TGLF parallel velocity `VPAR` and parallel velocity shear `VPAR_SHEAR` at `gridpoint_cp` for a species
+rotating toroidally with angular frequency `w0` (GACODE sign convention, `w0 = -Ω_φ`)
 """
-function InputTGLF(dd::IMAS.dd, rho::AbstractVector{Float64}, sat::Symbol=:sat0, electromagnetic::Bool=false, lump_ions::Bool=true; MXH_modes::Int=1)
-    eqt = dd.equilibrium.time_slice[]
-    cp1d = dd.core_profiles.profiles_1d[]
-    gridpoint_cp = [argmin_abs(cp1d.grid.rho_tor_norm, ρ) for ρ in rho]
-    return InputTGLF(eqt, cp1d, gridpoint_cp, sat, electromagnetic, lump_ions; MXH_modes, wall=dd.wall)
+function tglf_parallel_flow(w0::AbstractVector, rmin::AbstractVector, Rmaj::AbstractVector, gridpoint_cp::AbstractVector{Int}, c_s, a, sign_it)
+    w0p = IMAS.gradient(rmin, w0; method=:backward)
+    gamma_p = @. @views -Rmaj[gridpoint_cp] * w0p[gridpoint_cp]
+    mach = @. @views Rmaj[gridpoint_cp] * w0[gridpoint_cp] / c_s
+    return (@. -sign_it * mach), (@. -sign_it * (a / c_s) * gamma_p)
 end
 
 """
-    InputTGLF(dd::IMAS.dd, gridpoint_cp::AbstractVector{Int}, sat::Symbol=:sat0, electromagnetic::Bool=false, lump_ions::Bool=true)
+    InputTGLF(dd::IMAS.dd, rho::AbstractVector{Float64}, sat::Symbol=:sat0, electromagnetic::Bool=false, lump_ions::Bool=true; MXH_modes::Int=1, parallel_flow::Symbol=:exb)
 
-Evaluate TGLF input parameters at given core profiles grid indexes
+Evaluate TGLF input parameters at given radii
+
+`parallel_flow` selects the flow used for the species parallel velocity (`VPAR_s`) and its shear (`VPAR_SHEAR_s`):
+
+  - `:exb` (default, TGYRO convention): all species flow with the ExB rotation `rotation_frequency_tor_sonic`,
+    so that `VPAR_SHEAR / VEXB_SHEAR = ±qR/r` (purely toroidal sonic rotation, Sugama & Horton 1998)
+  - `:species`: each ion species flows with its own `rotation_frequency_tor` (ExB + diamagnetic + poloidal-flow
+    contributions, see `IMAS.sonic2ωtor`); electrons take the flow of the most abundant ion
+
+`VEXB_SHEAR` is always computed from `rotation_frequency_tor_sonic`.
 """
-function InputTGLF(dd::IMAS.dd, gridpoint_cp::AbstractVector{Int}, sat::Symbol=:sat0, electromagnetic::Bool=false, lump_ions::Bool=true; MXH_modes::Int=1)
+function InputTGLF(dd::IMAS.dd, rho::AbstractVector{Float64}, sat::Symbol=:sat0, electromagnetic::Bool=false, lump_ions::Bool=true; MXH_modes::Int=1, parallel_flow::Symbol=:exb)
     eqt = dd.equilibrium.time_slice[]
     cp1d = dd.core_profiles.profiles_1d[]
-    return InputTGLF(eqt, cp1d, gridpoint_cp, sat, electromagnetic, lump_ions; MXH_modes, wall=dd.wall)
+    gridpoint_cp = [argmin_abs(cp1d.grid.rho_tor_norm, ρ) for ρ in rho]
+    return InputTGLF(eqt, cp1d, gridpoint_cp, sat, electromagnetic, lump_ions; MXH_modes, wall=dd.wall, parallel_flow)
+end
+
+"""
+    InputTGLF(dd::IMAS.dd, gridpoint_cp::AbstractVector{Int}, sat::Symbol=:sat0, electromagnetic::Bool=false, lump_ions::Bool=true; MXH_modes::Int=1, parallel_flow::Symbol=:exb)
+
+Evaluate TGLF input parameters at given core profiles grid indexes (see the `rho` method for `parallel_flow`)
+"""
+function InputTGLF(dd::IMAS.dd, gridpoint_cp::AbstractVector{Int}, sat::Symbol=:sat0, electromagnetic::Bool=false, lump_ions::Bool=true; MXH_modes::Int=1, parallel_flow::Symbol=:exb)
+    eqt = dd.equilibrium.time_slice[]
+    cp1d = dd.core_profiles.profiles_1d[]
+    return InputTGLF(eqt, cp1d, gridpoint_cp, sat, electromagnetic, lump_ions; MXH_modes, wall=dd.wall, parallel_flow)
 end
 
 function InputTGLF(
@@ -40,7 +62,10 @@ function InputTGLF(
     electromagnetic::Bool,
     lump_ions::Bool;
     MXH_modes::Int=1,
-    wall=nothing) where {T<:Real}
+    wall=nothing,
+    parallel_flow::Symbol=:exb) where {T<:Real}
+
+    @assert parallel_flow in (:exb, :species) "InputTGLF: `parallel_flow` must be `:exb` or `:species`, not `:$parallel_flow`"
 
     e = IMAS.cgs.e # statcoul
     k = IMAS.cgs.k # erg/eV
@@ -152,14 +177,23 @@ function InputTGLF(
     input_tglf.RLTS_1 = @. a * dlntedr
 
     c_s = GACODE.c_s.(Te)
+
+    # ExB shear from the ExB rotation ω_E = -dΦ/dψ (GACODE w0 has the opposite toroidal-angle convention)
     w0 = @. -cp1d.rotation_frequency_tor_sonic
     w0p = IMAS.gradient(rmin, w0; method=:backward)
-    gamma_p = @. @views -Rmaj[gridpoint_cp] * w0p[gridpoint_cp]
     gamma_e = @. @views -rmin[gridpoint_cp] / q * w0p[gridpoint_cp]
-    mach = @. @views Rmaj[gridpoint_cp] * w0[gridpoint_cp] / c_s
-    input_tglf.VPAR_1 = @. -input_tglf.SIGN_IT * mach
-    input_tglf.VPAR_SHEAR_1 = @. -input_tglf.SIGN_IT * (a / c_s) * gamma_p
     input_tglf.VEXB_SHEAR = @. -gamma_e * (a / c_s)
+
+    # parallel flow and its shear for each ion species (electrons take the flow of the most abundant ion)
+    if parallel_flow == :exb
+        vpar, vpar_shear = tglf_parallel_flow(w0, rmin, Rmaj, gridpoint_cp, c_s, a, input_tglf.SIGN_IT)
+        ion_vpar = [(vpar, vpar_shear) for ion in ions]
+    else
+        ion_vpar = [tglf_parallel_flow(-ion.rotation_frequency_tor, rmin, Rmaj, gridpoint_cp, c_s, a, input_tglf.SIGN_IT) for ion in ions]
+        vpar, vpar_shear = ion_vpar[argmax([sum(ion.density_thermal) for ion in ions])]
+    end
+    input_tglf.VPAR_1 = vpar
+    input_tglf.VPAR_SHEAR_1 = vpar_shear
 
     for iion in eachindex(ions)
         species = iion + 1
@@ -179,8 +213,8 @@ function InputTGLF(
 
         setproperty!(input_tglf, Symbol("TAUS_$species"), Ti ./ Te)
         setproperty!(input_tglf, Symbol("AS_$species"), ni ./ ne)
-        setproperty!(input_tglf, Symbol("VPAR_$species"), input_tglf.VPAR_1)
-        setproperty!(input_tglf, Symbol("VPAR_SHEAR_$species"), input_tglf.VPAR_SHEAR_1)
+        setproperty!(input_tglf, Symbol("VPAR_$species"), ion_vpar[iion][1])
+        setproperty!(input_tglf, Symbol("VPAR_SHEAR_$species"), ion_vpar[iion][2])
         setproperty!(input_tglf, Symbol("RLNS_$species"), a .* dlnnidr)
         setproperty!(input_tglf, Symbol("RLTS_$species"), a .* dlntidr)
     end
