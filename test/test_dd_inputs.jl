@@ -105,4 +105,46 @@ using TurbulentTransport: InputTGLF, InputCGYRO, InputTGLFEP, InputTGLFs
             @test its_ep[k].XNUE > 1e-4
         end
     end
+    @testset "InputTGLF parallel_flow" begin
+        IMAS = TurbulentTransport.IMAS
+        cp1d = dd.core_profiles.profiles_1d[]
+        @test any(!iszero, cp1d.rotation_frequency_tor_sonic)
+
+        # :exb (default) locks the parallel and ExB shears: VPAR_SHEAR / VEXB_SHEAR = |q| R / r (TGYRO convention)
+        its = InputTGLF(dd, rho, :sat1, false, true)
+        for it in its.tglfs
+            @test it.VPAR_SHEAR_2 / it.VEXB_SHEAR ≈ it.Q_LOC * it.RMAJ_LOC / it.RMIN_LOC
+            @test it.VPAR_2 == it.VPAR_3 == it.VPAR_1
+        end
+        @test_throws AssertionError InputTGLF(dd, rho, :sat1, false, true; parallel_flow=:bogus)
+
+        # :species with every ion rotating at ω_E reproduces :exb
+        dd2 = deepcopy(dd)
+        cp2 = dd2.core_profiles.profiles_1d[]
+        for ion in cp2.ion
+            ion.rotation_frequency_tor = copy(cp2.rotation_frequency_tor_sonic)
+        end
+        for lump in (true, false)
+            ref = InputTGLF(dd2, rho, :sat1, false, lump)
+            its2 = InputTGLF(dd2, rho, :sat1, false, lump; parallel_flow=:species)
+            for (a, b) in zip(ref.tglfs, its2.tglfs)
+                @test b.VEXB_SHEAR == a.VEXB_SHEAR
+                for s in 1:a.NS
+                    @test getproperty(b, Symbol("VPAR_$s")) ≈ getproperty(a, Symbol("VPAR_$s"))
+                    @test getproperty(b, Symbol("VPAR_SHEAR_$s")) ≈ getproperty(a, Symbol("VPAR_SHEAR_$s"))
+                end
+            end
+        end
+
+        # :species with the diamagnetic offsets (ion rotation from IMAS.sonic2ωtor): ExB shear unchanged,
+        # bulk and impurity flows differ, electrons follow the bulk ions
+        ref = InputTGLF(dd, rho, :sat1, false, true)
+        its3 = InputTGLF(dd, rho, :sat1, false, true; parallel_flow=:species)
+        for (a, b) in zip(ref.tglfs, its3.tglfs)
+            @test b.VEXB_SHEAR == a.VEXB_SHEAR
+            @test b.VPAR_1 == b.VPAR_2
+            @test b.VPAR_2 != b.VPAR_3
+            @test b.VPAR_SHEAR_2 != a.VPAR_SHEAR_2
+        end
+    end
 end
