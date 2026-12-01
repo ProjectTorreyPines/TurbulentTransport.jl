@@ -171,6 +171,19 @@ Base.@kwdef mutable struct InputCGYRO
     MOMENT_PRINT_FLAG::Union{Int64,Missing} = missing
     GFLUX_PRINT_FLAG::Union{Int64,Missing} = missing
     H_PRINT_FLAG::Union{Int64,Missing} = missing
+    EXCH_FLAG::Union{Int64,Missing} = missing
+
+    # Linear eigensolver (instead of time stepping); requires a CGYRO build with EIGEN_FLAG support
+    EIGEN_FLAG::Union{Int64,Missing} = missing     # 0: time stepping, 1: modes nearest (EIGEN_W_R, EIGEN_W_I), 2: most unstable modes, 3: most unstable of the modes nearest (EIGEN_W_R, EIGEN_W_I) (continuation)
+    EIGEN_NEV::Union{Int64,Missing} = missing
+    EIGEN_KDIM::Union{Int64,Missing} = missing
+    EIGEN_MAXIT::Union{Int64,Missing} = missing
+    EIGEN_W_R::Union{Float64,Missing} = missing
+    EIGEN_W_I::Union{Float64,Missing} = missing
+    EIGEN_SIGMA::Union{Float64,Missing} = missing
+    EIGEN_TOL::Union{Float64,Missing} = missing
+    EIGEN_METHOD::Union{Int64,Missing} = missing   # 0: auto, 1: orbit-Schur, 2: chain
+    EIGEN_GAMMA_MIN::Union{Float64,Missing} = missing  # EIGEN_FLAG=2: ky treated as stable if gamma < EIGEN_GAMMA_MIN*KY (<0: off)
 end
 
 function InputCGYRO(dd::IMAS.dd, gridpoint_cp::Integer, lump_ions::Bool; MXH_modes::Int=1, fast_ions::Bool=true)

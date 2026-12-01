@@ -567,6 +567,11 @@ function check_cgyro_convergence(rundir::String)
 
     info = read(infofile, String)
 
+    # Linear eigensolver (EIGEN_FLAG>0): a single solve, done once the eigenvalue is reported
+    if occursin("Eigen: omega=", info)
+        return :converged
+    end
+
     if occursin("Linear converged", info) || occursin("Underflow in calculation of frequency error", info)
         return :converged
     end
@@ -700,43 +705,65 @@ function have_slurm()
 end
 
 """
-    run_cgyro_local(rundirs::Vector{String}; n_mpi::Int=4, n_omp::Int=1) -> Nothing
+    run_cgyro_local(rundirs::Vector{String}; n_mpi::Int=4, n_omp::Int=1, n_concurrent::Int=1) -> Nothing
 
-Run linear CGYRO directly via the local `cgyro` wrapper script (`cgyro -n N -e <dir>`)
-for each rundir, sequentially. Used when no slurm/srun is available — i.e. on a
-workstation where GACODE is installed locally.
+Run linear CGYRO locally for each rundir, `n_concurrent` runs at a time. Used when no
+slurm/srun is available — i.e. on a workstation where GACODE is installed locally.
 
-Requires `cgyro` to be on PATH (typically `\$GACODE_ROOT/cgyro/bin/cgyro`).
+With `n_mpi > 1` runs go through the `cgyro` wrapper script (`cgyro -n N -e <dir>`, which
+must be on PATH). With `n_mpi == 1` (required by the CGYRO eigensolver, `EIGEN_FLAG>0`) the
+input is parsed with `cgyro_parse.py` and `\$GACODE_ROOT/cgyro/src/cgyro` is launched directly
+as an MPI singleton, so no `mpirun` is needed (nor one matching the MPI CGYRO was built with).
 """
-function run_cgyro_local(rundirs::Vector{String}; n_mpi::Int=4, n_omp::Int=1)
-    Sys.which("cgyro") === nothing &&
-        error("`cgyro` not found on PATH; cannot run locally. Source the GACODE setup first.")
+function run_cgyro_local(rundirs::Vector{String}; n_mpi::Int=4, n_omp::Int=1, n_concurrent::Int=1)
+    if n_mpi == 1
+        root = _require_env("GACODE_ROOT")
+        exe = joinpath(root, "cgyro", "src", "cgyro")
+        parser = joinpath(root, "cgyro", "bin", "cgyro_parse.py")
+        isfile(exe) || error("CGYRO executable not found at $exe")
+        python = something(Sys.which("python"), Sys.which("python3"), Some(nothing))
+        python === nothing && error("python not found on PATH (needed for cgyro_parse.py)")
+    else
+        Sys.which("cgyro") === nothing &&
+            error("`cgyro` not found on PATH; cannot run locally. Source the GACODE setup first.")
+    end
 
-    for (i, rundir) in enumerate(rundirs)
-        @info "Local CGYRO ($i/$(length(rundirs))): $(basename(rundir)) (n=$n_mpi, nomp=$n_omp)"
+    failed = String[]
+    asyncmap(collect(enumerate(rundirs)); ntasks=max(1, n_concurrent)) do (i, rundir)
+        @info "Local CGYRO ($i/$(length(rundirs))): $(_rundir_label(rundir)) (n=$n_mpi, nomp=$n_omp)"
         logfile = joinpath(rundir, "cgyro.log")
-        local_dir = basename(rundir)
-        parent = dirname(rundir)
-        # cgyro's `-e <dir>` resolves relative to the parent of the simdir, so cd one level up
-        cmd = pipeline(
-            Cmd(`cgyro -n $n_mpi -nomp $n_omp -e $local_dir`; dir=parent);
-            stdout=logfile, stderr=logfile, append=false,
-        )
+        cmds = if n_mpi == 1
+            [Cmd(`$python $parser`; dir=rundir),
+             addenv(Cmd(`$exe 0`; dir=rundir), "OMP_NUM_THREADS" => string(n_omp))]
+        else
+            # cgyro's `-e <dir>` resolves relative to the parent of the simdir, so cd one level up
+            [Cmd(`cgyro -n $n_mpi -nomp $n_omp -e $(basename(rundir))`; dir=dirname(rundir))]
+        end
         try
-            run(cmd)
+            rm(logfile; force=true)
+            for cmd in cmds
+                run(pipeline(cmd; stdout=logfile, stderr=logfile, append=true))
+            end
         catch e
+            e isa InterruptException && rethrow(e)
             tail = try
                 lines = readlines(logfile)
                 join(lines[max(1, end - 30):end], "\n")
             catch
                 "(no log)"
             end
-            @error "Local CGYRO failed for $(basename(rundir)):\n$tail"
-            rethrow(e)
+            @error "Local CGYRO failed for $(_rundir_label(rundir)):\n$tail"
+            push!(failed, rundir)
         end
     end
+    # the other runs are finished first, so one failure does not waste the rest of a shared pool
+    isempty(failed) || error("Local CGYRO failed for $(length(failed)) of $(length(rundirs)) runs: " *
+                             join(_rundir_label.(failed), ", "))
     return nothing
 end
+
+# "rho_0.5/KY_3" style label: the ky directory and its parent (the radial point)
+_rundir_label(rundir::AbstractString) = joinpath(basename(dirname(rundir)), basename(rundir))
 
 """
     interactive_node_count() -> Int
@@ -895,7 +922,16 @@ Workflow:
 7. Returns FluxSolution
 
 If `wait_for_completion=false`, returns the run state for later checking with `refresh_qlgyro!`.
+In local mode (no slurm), `n_concurrent` ky runs are executed at the same time; with `n_mpi=1` CGYRO
+is launched directly (no `mpirun`), as required by the CGYRO eigensolver (`EIGEN_FLAG>0`).
+With the eigensolver, `warm_start_basedir` (the `basedir` of a previous call with the same ky grid,
+e.g. the previous flux-matching iteration) starts each ky from that run's eigenvectors (see `warm_start_ky!`).
+With `eigen_continuation=true` (and `EIGEN_FLAG=2`), a warm-started ky is instead solved by shift-invert
+at its previous eigenvalue (`EIGEN_FLAG=3`, Krylov dimension `continuation_kdim`), reporting the most
+unstable converged mode near it; this follows the previous mode and can miss a different mode that
+became dominant, so callers should run the full Cayley search (`eigen_continuation=false`) periodically.
 Set `ky_indices` to run only specific ky points (1-indexed) for testing.
+For several radial points run locally, `run_qlgyro_local` shares one job pool across them.
 """
 function run_qlgyro(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYRO;
                     basedir::String="",
@@ -908,7 +944,124 @@ function run_qlgyro(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYRO;
                     ky_indices::Union{Nothing,Vector{Int}}=nothing,
                     wait_for_completion::Bool=true,
                     poll_interval::Int=60,
-                    local_mode::Union{Bool,Nothing}=nothing)
+                    local_mode::Union{Bool,Nothing}=nothing,
+                    n_concurrent::Int=1,
+                    warm_start_basedir::String="",
+                    eigen_continuation::Bool=false,
+                    continuation_kdim::Int=16)
+
+    prep = prepare_qlgyro_runs(input_cgyro, input_qlgyro; basedir, ky_indices, warm_start_basedir,
+                               eigen_continuation, continuation_kdim)
+    state = prep.state
+    basedir = state.basedir
+    ky_grid = state.ky_grid
+    active_indices = prep.active_indices
+    rundirs_to_launch = prep.rundirs
+
+    interactive = is_interactive_node()
+    use_local = local_mode === nothing ? !interactive && !have_slurm() : local_mode
+
+    if interactive && !isempty(rundirs_to_launch)
+        n_nodes = interactive_node_count()
+        @info "Interactive mode detected ($n_nodes nodes). Running $(length(rundirs_to_launch)) CGYRO jobs directly via srun."
+        run_cgyro_interactive(rundirs_to_launch; gpu=gpu, n_mpi=min(n_mpi, 4), n_omp=1)
+        record_finished_runs!(state, rundirs_to_launch)
+    elseif use_local && !isempty(rundirs_to_launch)
+        @info "Local mode: running $(length(rundirs_to_launch)) CGYRO jobs locally ($n_concurrent at a time)."
+        run_cgyro_local(rundirs_to_launch[sortperm_longest_first(prep.costs)]; n_mpi=n_mpi, n_omp=n_omp, n_concurrent=n_concurrent)
+        record_finished_runs!(state, rundirs_to_launch)
+    else
+        for ky_dir in rundirs_to_launch
+            iky = parse(Int, match(r"KY_(\d+)", basename(ky_dir))[1])
+            job_id = submit_cgyro_job(ky_dir; gpu=gpu, n_mpi=n_mpi, n_omp=n_omp, walltime=walltime, repo=repo, qos=qos)
+            state.slurm_ids[iky] = job_id
+            state.submitted[iky] = true
+            @info "KY_$iky (ky=$(round(ky_grid[iky], digits=4))): submitted job $job_id"
+        end
+    end
+
+    save_run_state(state)
+
+    if !wait_for_completion
+        return state
+    end
+
+    # In local/interactive modes the runs are synchronous; skip the slurm poll loop.
+    if !(use_local || interactive)
+        @info "Waiting for all CGYRO jobs to complete..."
+        max_resubmits = 3
+        resubmit_count = zeros(Int, length(ky_grid))
+
+        while !all(state.converged[i] for i in active_indices)
+            sleep(poll_interval)
+            refresh_qlgyro!(state; active_indices=active_indices, gpu=gpu, n_mpi=n_mpi, n_omp=n_omp,
+                            walltime=walltime, repo=repo, max_resubmits=max_resubmits,
+                            resubmit_count=resubmit_count)
+        end
+    end
+
+    return compute_qlgyro_fluxes(input_cgyro, input_qlgyro, state;
+                                 gbflux_path=joinpath(basedir, "out.qlgyro.gbflux"))
+end
+
+"""
+    run_qlgyro_local(input_cgyros, input_qlgyros; basedirs, warm_start_basedirs=fill("", n),
+                     n_omp=1, n_concurrent=1, eigen_continuation=false, continuation_kdim=16)
+        -> Vector{GACODE.FluxSolution}
+
+Local-mode `run_qlgyro` for several radial points at once: the CGYRO runs of all radii share one
+pool of `n_concurrent` jobs (launched directly, `n_mpi=1`, as for the eigensolver) instead of
+running one radius after another, so no slot idles while the last ky of a radius finishes.
+Jobs are started longest first, using the timing of the run each ky is warm started from
+(ky without a previous timing go first). Each radius gets its own `basedirs[k]` (required) and
+optional `warm_start_basedirs[k]`; the results are the same as calling `run_qlgyro` per radius.
+"""
+function run_qlgyro_local(input_cgyros::AbstractVector{InputCGYRO}, input_qlgyros::AbstractVector{InputQLGYRO};
+                          basedirs::AbstractVector{<:AbstractString},
+                          warm_start_basedirs::AbstractVector{<:AbstractString}=fill("", length(input_cgyros)),
+                          n_omp::Int=1,
+                          n_concurrent::Int=1,
+                          eigen_continuation::Bool=false,
+                          continuation_kdim::Int=16)
+    n = length(input_cgyros)
+    @assert length(input_qlgyros) == length(basedirs) == length(warm_start_basedirs) == n
+    any(isempty, basedirs) && error("run_qlgyro_local: every radial point needs its own basedir")
+    allunique(basedirs) || error("run_qlgyro_local: basedirs must be distinct")
+
+    preps = [prepare_qlgyro_runs(input_cgyros[k], input_qlgyros[k]; basedir=String(basedirs[k]),
+                                 warm_start_basedir=String(warm_start_basedirs[k]), eigen_continuation, continuation_kdim)
+             for k in 1:n]
+    rundirs = reduce(vcat, (p.rundirs for p in preps); init=String[])
+    costs = reduce(vcat, (p.costs for p in preps); init=Float64[])
+    if !isempty(rundirs)
+        @info "Local mode: running $(length(rundirs)) CGYRO jobs for $n radial points ($n_concurrent at a time, longest first)."
+        run_cgyro_local(rundirs[sortperm_longest_first(costs)]; n_mpi=1, n_omp, n_concurrent)
+    end
+
+    return map(1:n) do k
+        state = preps[k].state
+        record_finished_runs!(state, preps[k].rundirs)
+        save_run_state(state)
+        compute_qlgyro_fluxes(input_cgyros[k], input_qlgyros[k], state;
+                              gbflux_path=joinpath(state.basedir, "out.qlgyro.gbflux"))
+    end
+end
+
+"""
+    prepare_qlgyro_runs(input_cgyro, input_qlgyro; basedir="", ky_indices=nothing, warm_start_basedir="",
+                        eigen_continuation=false, continuation_kdim=16) -> NamedTuple
+
+Set up the run directories of one `run_qlgyro` call (ky grid, run state, per-ky `input.cgyro`,
+warm start) without running anything. Returns `(state, active_indices, rundirs, costs)`: the ky
+directories still to run and, for each, the wall time [s] of the run it is warm started from
+(`NaN` if unknown), used to start the longest jobs first.
+"""
+function prepare_qlgyro_runs(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYRO;
+                             basedir::String="",
+                             ky_indices::Union{Nothing,Vector{Int}}=nothing,
+                             warm_start_basedir::String="",
+                             eigen_continuation::Bool=false,
+                             continuation_kdim::Int=16)
 
     input_hash = qlgyro_run_hash(input_cgyro)
 
@@ -945,6 +1098,9 @@ function run_qlgyro(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYRO;
     active_indices = ky_indices !== nothing ? ky_indices : collect(1:length(ky_grid))
 
     rundirs_to_launch = String[]
+    costs = Float64[]
+    n_warm = 0
+    n_cont = 0
 
     for iky in active_indices
         ky_dir = joinpath(basedir, "KY_$iky")
@@ -960,6 +1116,25 @@ function run_qlgyro(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYRO;
         # Per-ky inputs embed all species data directly, so use PROFILE_MODEL=1
         # (PROFILE_MODEL=2 would require an input.gacode profiles file alongside).
         ic_ky.PROFILE_MODEL = 1
+        cost = NaN
+        if !isempty(warm_start_basedir)
+            prev_dir = joinpath(warm_start_basedir, "KY_$iky")
+            cost = cgyro_eigen_walltime(prev_dir)
+            warm = warm_start_ky!(ky_dir, prev_dir, ky_grid[iky])
+            n_warm += warm
+            # continuation: shift-invert at the previous (converged) eigenvalue, most unstable
+            # converged mode reported (EIGEN_FLAG=3); otherwise the Cayley search of input_cgyro
+            if warm && eigen_continuation && !ismissing(ic_ky.EIGEN_FLAG) && ic_ky.EIGEN_FLAG == 2
+                freq, gamma = parse_cgyro_eigenvalue(prev_dir)
+                if (freq, gamma) != (0.0, 0.0)
+                    ic_ky.EIGEN_FLAG = 3
+                    ic_ky.EIGEN_W_R = freq
+                    ic_ky.EIGEN_W_I = gamma
+                    ic_ky.EIGEN_KDIM = continuation_kdim
+                    n_cont += 1
+                end
+            end
+        end
         save(ic_ky, joinpath(ky_dir, "input.cgyro"))
 
         status = check_cgyro_convergence(ky_dir)
@@ -978,75 +1153,62 @@ function run_qlgyro(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYRO;
         end
 
         push!(rundirs_to_launch, ky_dir)
+        push!(costs, cost)
     end
 
-    interactive = is_interactive_node()
-    use_local = local_mode === nothing ? !interactive && !have_slurm() : local_mode
-
-    if interactive && !isempty(rundirs_to_launch)
-        n_nodes = interactive_node_count()
-        @info "Interactive mode detected ($n_nodes nodes). Running $(length(rundirs_to_launch)) CGYRO jobs directly via srun."
-        run_cgyro_interactive(rundirs_to_launch; gpu=gpu, n_mpi=min(n_mpi, 4), n_omp=1)
-
-        for ky_dir in rundirs_to_launch
-            iky = parse(Int, match(r"KY_(\d+)", basename(ky_dir))[1])
-            state.submitted[iky] = true
-            status = check_cgyro_convergence(ky_dir)
-            if status == :converged
-                state.converged[iky] = true
-                @info "KY_$iky: converged!"
-            else
-                @warn "KY_$iky: finished with status=$status"
-            end
-        end
-    elseif use_local && !isempty(rundirs_to_launch)
-        @info "Local mode: running $(length(rundirs_to_launch)) CGYRO jobs sequentially via local `cgyro`."
-        run_cgyro_local(rundirs_to_launch; n_mpi=n_mpi, n_omp=n_omp)
-
-        for ky_dir in rundirs_to_launch
-            iky = parse(Int, match(r"KY_(\d+)", basename(ky_dir))[1])
-            state.submitted[iky] = true
-            status = check_cgyro_convergence(ky_dir)
-            if status == :converged
-                state.converged[iky] = true
-                @info "KY_$iky: converged!"
-            else
-                @warn "KY_$iky: finished with status=$status"
-            end
-        end
-    else
-        for ky_dir in rundirs_to_launch
-            iky = parse(Int, match(r"KY_(\d+)", basename(ky_dir))[1])
-            job_id = submit_cgyro_job(ky_dir; gpu=gpu, n_mpi=n_mpi, n_omp=n_omp, walltime=walltime, repo=repo, qos=qos)
-            state.slurm_ids[iky] = job_id
-            state.submitted[iky] = true
-            @info "KY_$iky (ky=$(round(ky_grid[iky], digits=4))): submitted job $job_id"
-        end
+    if !isempty(warm_start_basedir)
+        @info "Eigensolver warm start for $n_warm of $(length(active_indices)) ky ($n_cont by continuation) from $warm_start_basedir"
     end
 
-    save_run_state(state)
-
-    if !wait_for_completion
-        return state
-    end
-
-    # In local/interactive modes the runs are synchronous; skip the slurm poll loop.
-    if !(use_local || interactive)
-        @info "Waiting for all CGYRO jobs to complete..."
-        max_resubmits = 3
-        resubmit_count = zeros(Int, length(ky_grid))
-
-        while !all(state.converged[i] for i in active_indices)
-            sleep(poll_interval)
-            refresh_qlgyro!(state; active_indices=active_indices, gpu=gpu, n_mpi=n_mpi, n_omp=n_omp,
-                            walltime=walltime, repo=repo, max_resubmits=max_resubmits,
-                            resubmit_count=resubmit_count)
-        end
-    end
-
-    return compute_qlgyro_fluxes(input_cgyro, input_qlgyro, state;
-                                 gbflux_path=joinpath(basedir, "out.qlgyro.gbflux"))
+    return (; state, active_indices, rundirs=rundirs_to_launch, costs)
 end
+
+"""
+    record_finished_runs!(state::QLGYRORunState, rundirs)
+
+Mark the ky directories `rundirs` (run synchronously) as submitted and record whether they converged.
+"""
+function record_finished_runs!(state::QLGYRORunState, rundirs::AbstractVector{<:AbstractString})
+    for ky_dir in rundirs
+        iky = parse(Int, match(r"KY_(\d+)", basename(ky_dir))[1])
+        state.submitted[iky] = true
+        status = check_cgyro_convergence(ky_dir)
+        if status == :converged
+            state.converged[iky] = true
+            @info "$(_rundir_label(ky_dir)): converged!"
+        else
+            @warn "$(_rundir_label(ky_dir)): finished with status=$status"
+        end
+    end
+    return state
+end
+
+"""
+    cgyro_eigen_walltime(rundir) -> Float64
+
+Wall time [s] (assemble + factor + Arnoldi) of a finished CGYRO eigensolver run, from the
+`# time [s]:` line of `out.cgyro.eigen`; `NaN` if there is none.
+"""
+function cgyro_eigen_walltime(rundir::AbstractString)
+    f = joinpath(rundir, "out.cgyro.eigen")
+    isfile(f) || return NaN
+    for line in eachline(f)
+        if startswith(line, "# time [s]:")
+            vals = [parse(Float64, m.match) for m in eachmatch(r"[-+]?\d+\.?\d*(?:[eE][-+]?\d+)?", line[12:end])]
+            return isempty(vals) ? NaN : sum(vals)
+        end
+    end
+    return NaN
+end
+
+"""
+    sortperm_longest_first(costs) -> Vector{Int}
+
+Launch order for jobs with estimated costs `costs`: unknown (`NaN`) first, then decreasing cost
+(stable, so equal costs keep their order).
+"""
+sortperm_longest_first(costs::AbstractVector{<:Real}) =
+    sortperm(costs; by=c -> isnan(c) ? Inf : c, rev=true, alg=Base.Sort.DEFAULT_STABLE)
 
 """
     run_qlgyro(input_tglf::InputTGLF; kwargs...)
@@ -1142,6 +1304,29 @@ function refresh_qlgyro!(state::QLGYRORunState;
 end
 
 """
+    warm_start_ky!(ky_dir, prev_dir, ky) -> Bool
+
+Eigensolver warm start: move the converged eigenvectors of a previous CGYRO run
+(`prev_dir/out.cgyro.eigen.vec`, written with `EIGEN_FLAG>0`) to `ky_dir/in.cgyro.eigen.v0`,
+which CGYRO uses as the Krylov start vector. Only done when the previous run had the same `KY`
+(CGYRO itself checks that the grid matches and otherwise falls back to a random start).
+The file is moved, not copied, so only the latest vectors are kept on disk.
+"""
+function warm_start_ky!(ky_dir::AbstractString, prev_dir::AbstractString, ky::Real)
+    dst = joinpath(ky_dir, "in.cgyro.eigen.v0")
+    rm(dst; force=true)
+    src = joinpath(prev_dir, "out.cgyro.eigen.vec")
+    prev_input = joinpath(prev_dir, "input.cgyro")
+    (isfile(src) && isfile(prev_input)) || return false
+    line = findfirst(l -> startswith(l, "KY="), readlines(prev_input))
+    line === nothing && return false
+    prev_ky = tryparse(Float64, strip(split(readlines(prev_input)[line], "=")[2]))
+    (prev_ky !== nothing && isapprox(prev_ky, ky; rtol=1e-8)) || return false
+    mv(src, dst; force=true)
+    return true
+end
+
+"""
     compute_qlgyro_fluxes(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYRO, state::QLGYRORunState;
                           sat_rule=nothing, alpha_zf=nothing) -> GACODE.FluxSolution
 
@@ -1156,8 +1341,11 @@ function compute_qlgyro_fluxes(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYR
     nky = length(state.ky_values)
     nmodes = 1  # linear CGYRO gives dominant mode only
     n_field = 3  # Phi, Apar, Bpar (or fewer, padded with zeros)
+    n_field_run = ismissing(input_cgyro.N_FIELD) ? 1 : Int(input_cgyro.N_FIELD)  # fields in bin.cgyro.ky_flux
 
     # Parse growth rates and frequencies from CGYRO
+    gamma_floor = (!ismissing(input_cgyro.EIGEN_FLAG) && input_cgyro.EIGEN_FLAG == 2 && !ismissing(input_cgyro.EIGEN_GAMMA_MIN)) ?
+                  Float64(input_cgyro.EIGEN_GAMMA_MIN) : -1.0
     gamma_cgyro = zeros(Float64, nky)  # growth rate per ky
     freq_cgyro = zeros(Float64, nky)   # frequency per ky
 
@@ -1171,11 +1359,16 @@ function compute_qlgyro_fluxes(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYR
         # Parse eigenvalue
         freq, gamma = parse_cgyro_eigenvalue(ky_dir)
         gamma_cgyro[iky] = max(gamma, 0.0)  # set negative (stable) growth rates to 0
+        # eigensolver growth-rate floor: the ky is treated as stable below EIGEN_GAMMA_MIN*ky
+        # (CGYRO stops early there, so the reported mode is not converged)
+        if gamma_floor >= 0.0 && gamma < gamma_floor * state.ky_values[iky]
+            gamma_cgyro[iky] = 0.0
+        end
         freq_cgyro[iky] = freq
 
-        ql_raw = parse_cgyro_qlflux(ky_dir, ns, n_field)
+        ql_raw = parse_cgyro_qlflux(ky_dir, ns, n_field_run)
         # CGYRO convention: qlflux_ky = flux * ky
-        ql_flux_cgyro[iky, :, :, :] .= Float64.(ql_raw) .* state.ky_values[iky]
+        ql_flux_cgyro[iky, :, 1:n_field_run, :] .= Float64.(ql_raw) .* state.ky_values[iky]
     end
 
     # Reorder species CGYRO [ion1..ion(N-1), e] -> TJLF [e, ion1..ion(N-1)]
