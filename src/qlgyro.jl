@@ -18,15 +18,64 @@ Base.@kwdef mutable struct InputQLGYRO
     RESTART_MODE::Union{Int,Missing} = missing
 end
 
+# ============================================================================
+# ExB shear sign conventions
+#
+#   CGYRO   GAMMA_E    = -(r/q) dω0/dr a/c_s, with q signed as in CGYRO (sign(q) = IPCCW*BTCCW)
+#   TGLF    VEXB_SHEAR = -BTCCW * GAMMA_E      (= -sign(q)*IPCCW*GAMMA_E, GACODE locpargen;
+#                                                 same as InputTGLF(dd) vs InputCGYRO(dd))
+#   QLGYRO  GAMMA_E    such that VEXB_SHEAR = -IPCCW * GAMMA_E   (qlgyro_tglf_map.f90, where
+#                                                 TGLF SIGN_IT = IPCCW)
+#
+# A nonzero QLGYRO GAMMA_E also turns rotation on in the GACODE qlgyro executable: without it
+# the executable zeroes the CGYRO GAMMA_E, GAMMA_P and MACH.
+# ============================================================================
+
+_ccw_sign(x) = ismissing(x) ? 1.0 : Float64(sign(x))
+
+"""
+    qlgyro_gamma_e(input_cgyro::InputCGYRO)
+
+QLGYRO `GAMMA_E` (input.qlgyro) equivalent to the ExB shear `GAMMA_E` of `input_cgyro`,
+i.e. the one giving the saturation rule the same `VEXB_SHEAR` as the TGLF input of that plasma.
+"""
+function qlgyro_gamma_e(input_cgyro::InputCGYRO)
+    ismissing(input_cgyro.GAMMA_E) && return 0.0
+    return _ccw_sign(input_cgyro.BTCCW) * _ccw_sign(input_cgyro.IPCCW) * Float64(input_cgyro.GAMMA_E)
+end
+
+"""
+    qlgyro_vexb_shear(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYRO)
+
+TGLF `VEXB_SHEAR` seen by the QLGYRO saturation rule: from `input_qlgyro.GAMMA_E` when set
+(as the GACODE qlgyro executable does), otherwise from the ExB shear of `input_cgyro`.
+"""
+function qlgyro_vexb_shear(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYRO)
+    if !ismissing(input_qlgyro.GAMMA_E)
+        return -_ccw_sign(input_cgyro.IPCCW) * Float64(input_qlgyro.GAMMA_E)
+    end
+    ismissing(input_cgyro.GAMMA_E) && return 0.0
+    return -_ccw_sign(input_cgyro.BTCCW) * Float64(input_cgyro.GAMMA_E)
+end
+
 """
     run_qlgyro(input_qlgyro::InputQLGYRO, input_cgyro::InputCGYRO)
 
 Run QLGYRO starting from a InputQLGYRO and InputCGYRO
 
+When `input_qlgyro.GAMMA_E` is missing it is set from the ExB shear of `input_cgyro` (see `qlgyro_gamma_e`),
+so that the run includes rotation (ExB shear in the saturation rule, GAMMA_P and MACH in CGYRO).
+Set it to 0.0 to run without rotation.
+
 Returns a `FluxSolution` structure
 """
 function run_qlgyro(input_qlgyro::InputQLGYRO, input_cgyro::InputCGYRO)
     folder = mktempdir()
+
+    if ismissing(input_qlgyro.GAMMA_E)
+        input_qlgyro = deepcopy(input_qlgyro)
+        input_qlgyro.GAMMA_E = qlgyro_gamma_e(input_cgyro)
+    end
 
     save(input_cgyro, joinpath(folder, "input.cgyro"))
     save(input_qlgyro, joinpath(folder, "input.qlgyro"))
@@ -177,14 +226,9 @@ function tglf_to_cgyro(input_tglf::InputTGLF)
     ic.NU_EE = input_tglf.XNUE
     ic.COLLISION_MODEL = 4  # Sugama (standard for CGYRO linear)
 
-    # Rotation
-    # TGLF VEXB_SHEAR -> CGYRO GAMMA_E
-    # These are normalized differently. For LOCAL model:
-    # TGLF: VEXB_SHEAR = -(r/q)*(d omega_0/d r) * (a/c_s) (in units_in=GYRO)
-    # CGYRO: GAMMA_E = -(r/q)*(d omega_0/d r) * (a/c_s)
-    # So GAMMA_E = VEXB_SHEAR for GYRO units
+    # Rotation: TGLF VEXB_SHEAR = -BTCCW * CGYRO GAMMA_E (see "ExB shear sign conventions")
     if !TJLF.is_unset(input_tglf.VEXB_SHEAR) && input_tglf.VEXB_SHEAR != 0.0
-        ic.GAMMA_E = input_tglf.VEXB_SHEAR
+        ic.GAMMA_E = -input_tglf.SIGN_BT * input_tglf.VEXB_SHEAR
     end
 
     # Species mapping: TGLF species 1 = electrons, 2..NS = ions
@@ -314,10 +358,8 @@ function build_input_tjlf(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYRO;
     input_tjlf.XNUE = ismissing(input_cgyro.NU_EE) ? 0.0 : input_cgyro.NU_EE
     input_tjlf.DEBYE = ismissing(input_cgyro.LAMBDA_STAR) ? 0.0 : input_cgyro.LAMBDA_STAR
 
-    # ---- Rotation: CGYRO GAMMA_E = TGLF VEXB_SHEAR (GYRO units) ----
-    gamma_e = !ismissing(input_qlgyro.GAMMA_E) ? input_qlgyro.GAMMA_E :
-              (ismissing(input_cgyro.GAMMA_E) ? 0.0 : input_cgyro.GAMMA_E)
-    input_tjlf.VEXB_SHEAR = Float64(gamma_e)
+    # ---- Rotation: ExB shear of the saturation rule (see "ExB shear sign conventions") ----
+    input_tjlf.VEXB_SHEAR = qlgyro_vexb_shear(input_cgyro, input_qlgyro)
 
     # ---- Species: CGYRO ions(1..NS-1) + electrons(NS) → TJLF electrons(1) + ions(2..NS) ----
     # Electrons (CGYRO species NS → TJLF species 1)
@@ -1489,7 +1531,8 @@ function qlgyro_from_tglf(input_tglf::InputTGLF)
         input_qlgyro.KY = Float64(input_tglf.KY)
     end
     input_qlgyro.SAT_RULE = input_tglf.SAT_RULE
-    input_qlgyro.GAMMA_E = TJLF.is_unset(input_tglf.VEXB_SHEAR) ? 0.0 : Float64(input_tglf.VEXB_SHEAR)
+    # VEXB_SHEAR = -SIGN_IT * QLGYRO GAMMA_E (see "ExB shear sign conventions")
+    input_qlgyro.GAMMA_E = TJLF.is_unset(input_tglf.VEXB_SHEAR) ? 0.0 : -input_tglf.SIGN_IT * Float64(input_tglf.VEXB_SHEAR)
     return input_qlgyro
 end
 
