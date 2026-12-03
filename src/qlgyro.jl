@@ -304,7 +304,7 @@ function build_input_tjlf(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYRO;
     # ---- Miller geometry (CGYRO names → TJLF *_LOC names) ----
     input_tjlf.RMIN_LOC = input_cgyro.RMIN
     input_tjlf.RMAJ_LOC = input_cgyro.RMAJ
-    input_tjlf.Q_LOC = input_cgyro.Q
+    input_tjlf.Q_LOC = abs(input_cgyro.Q)  # CGYRO Q may carry the sign of q; TGLF takes |q|
     input_tjlf.KAPPA_LOC = input_cgyro.KAPPA
     input_tjlf.DELTA_LOC = input_cgyro.DELTA
     input_tjlf.ZETA_LOC = input_cgyro.ZETA
@@ -321,7 +321,6 @@ function build_input_tjlf(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYRO;
     if !ismissing(input_cgyro.S) && !ismissing(input_cgyro.Q) && !ismissing(input_cgyro.RMIN)
         input_tjlf.Q_PRIME_LOC = input_cgyro.Q^2 / input_cgyro.RMIN^2 * input_cgyro.S
     end
-    input_tjlf.P_PRIME_LOC = 0.0
     input_tjlf.BETA_LOC = 0.0
     input_tjlf.KX0_LOC = 0.0
 
@@ -361,6 +360,10 @@ function build_input_tjlf(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYRO;
     # ---- Rotation: ExB shear of the saturation rule (see "ExB shear sign conventions") ----
     input_tjlf.VEXB_SHEAR = qlgyro_vexb_shear(input_cgyro, input_qlgyro)
 
+    # ---- Parallel flow: TGLF VPAR = -SIGN_IT*MACH, VPAR_SHEAR = -SIGN_IT*GAMMA_P (GACODE locpargen), same for all species ----
+    vpar = ismissing(input_cgyro.MACH) ? 0.0 : -input_tjlf.SIGN_IT * Float64(input_cgyro.MACH)
+    vpar_shear = ismissing(input_cgyro.GAMMA_P) ? 0.0 : -input_tjlf.SIGN_IT * Float64(input_cgyro.GAMMA_P)
+
     # ---- Species: CGYRO ions(1..NS-1) + electrons(NS) → TJLF electrons(1) + ions(2..NS) ----
     # Electrons (CGYRO species NS → TJLF species 1)
     e_idx = ns
@@ -370,8 +373,8 @@ function build_input_tjlf(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYRO;
     input_tjlf.TAUS[1] = Float64(getproperty(input_cgyro, Symbol("TEMP_$e_idx")))
     input_tjlf.RLNS[1] = Float64(getproperty(input_cgyro, Symbol("DLNNDR_$e_idx")))
     input_tjlf.RLTS[1] = Float64(getproperty(input_cgyro, Symbol("DLNTDR_$e_idx")))
-    input_tjlf.VPAR[1] = 0.0
-    input_tjlf.VPAR_SHEAR[1] = 0.0
+    input_tjlf.VPAR[1] = vpar
+    input_tjlf.VPAR_SHEAR[1] = vpar_shear
 
     # Ions (CGYRO species 1..NS-1 → TJLF species 2..NS)
     for ic in 1:(ns - 1)
@@ -382,9 +385,17 @@ function build_input_tjlf(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYRO;
         input_tjlf.TAUS[it] = Float64(getproperty(input_cgyro, Symbol("TEMP_$ic")))
         input_tjlf.RLNS[it] = Float64(getproperty(input_cgyro, Symbol("DLNNDR_$ic")))
         input_tjlf.RLTS[it] = Float64(getproperty(input_cgyro, Symbol("DLNTDR_$ic")))
-        input_tjlf.VPAR[it] = 0.0
-        input_tjlf.VPAR_SHEAR[it] = 0.0
+        input_tjlf.VPAR[it] = vpar
+        input_tjlf.VPAR_SHEAR[it] = vpar_shear
     end
+
+    # Pressure gradient of the geometry, as CGYRO makes it from the species (cgyro_make_profiles set_betastar):
+    # beta_star = BETAE_UNIT * Σ_s n_s T_s/(n_e T_e) (dlnn_s/dr + dlnT_s/dr), and
+    # TGLF P_PRIME_LOC = (|q|/r) (-beta_star/8π) (GACODE locpargen)
+    beta_star = sum(input_tjlf.AS[is] * input_tjlf.TAUS[is] * (input_tjlf.RLNS[is] + input_tjlf.RLTS[is]) for is in 1:ns) /
+                (input_tjlf.AS[1] * input_tjlf.TAUS[1]) * input_tjlf.BETAE
+    ismissing(input_cgyro.BETA_STAR_SCALE) || (beta_star *= input_cgyro.BETA_STAR_SCALE)
+    input_tjlf.P_PRIME_LOC = input_tjlf.Q_LOC / input_tjlf.RMIN_LOC * (-beta_star / (8π))
 
     # ZEFF from quasineutrality: ZEFF = Σ_i n_i Z_i² / n_e (with n_e normalized to 1)
     zeff = 0.0
@@ -446,7 +457,7 @@ function build_input_tjlf(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYRO;
     input_tjlf.ALPHA_P = 1.0
     input_tjlf.ALPHA_MACH = 0.0
     input_tjlf.ALPHA_QUENCH = 0
-    input_tjlf.ALPHA_ZF = 1.0
+    input_tjlf.ALPHA_ZF = -1.0  # same as InputTGLF(dd): low-ky cutoff in the kypeak search
     input_tjlf.XNU_FACTOR = 1.0
     input_tjlf.DEBYE_FACTOR = 1.0
 
@@ -1375,6 +1386,8 @@ end
 Parse CGYRO outputs from each `KY_*` directory in `state` and apply TJLF saturation rules
 to produce quasilinear fluxes. Builds an `InputTJLF` directly from the (CGYRO, QLGYRO) pair
 via `build_input_tjlf` — no `InputTGLF` round-trip.
+The momentum flux is returned in TGLF's `STRESS_TOR` direction: CGYRO's (along its toroidal
+angle) times `-sign(IPCCW)`.
 """
 function compute_qlgyro_fluxes(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYRO, state::QLGYRORunState;
                                sat_rule::Union{Int,Nothing}=nothing, alpha_zf::Union{Real,Nothing}=nothing,
@@ -1395,6 +1408,12 @@ function compute_qlgyro_fluxes(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYR
     # CGYRO species order: ion1, ion2, ..., electrons
     ql_flux_cgyro = zeros(Float64, nky, ns, n_field, 3)
 
+    # CGYRO's momentum flux is along its toroidal angle (the direction of MACH and GAMMA_P), TGLF's
+    # STRESS_TOR along the direction of VPAR = -SIGN_IT*MACH (VPAR_SHEAR = -SIGN_IT*GAMMA_P; GACODE
+    # tgyro_tglf_map.f90 and InputTGLF(dd)). The momentum weights are converted to the TGLF frame so
+    # that STRESS_TOR_i means the same as for TGLF (TGYRO maps TGLF's back with -SIGN_IT, tgyro_flux.f90).
+    sign_it = ismissing(input_cgyro.IPCCW) ? 1.0 : sign(Float64(input_cgyro.IPCCW))
+
     for iky in 1:nky
         ky_dir = joinpath(state.basedir, "KY_$iky")
 
@@ -1411,6 +1430,7 @@ function compute_qlgyro_fluxes(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYR
         ql_raw = parse_cgyro_qlflux(ky_dir, ns, n_field_run)
         # CGYRO convention: qlflux_ky = flux * ky
         ql_flux_cgyro[iky, :, 1:n_field_run, :] .= Float64.(ql_raw) .* state.ky_values[iky]
+        ql_flux_cgyro[iky, :, :, 3] .*= -sign_it  # momentum: CGYRO φ frame → TGLF STRESS_TOR frame
     end
 
     # Reorder species CGYRO [ion1..ion(N-1), e] -> TJLF [e, ion1..ion(N-1)]
