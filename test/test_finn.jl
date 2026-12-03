@@ -1,3 +1,5 @@
+import ForwardDiff
+
 @testset "FINN model loading" begin
     @testset "load_finn_model returns FINNmodel or FINNensemble" begin
         model = TurbulentTransport.load_finn_model(TEST_FINN_MODEL)
@@ -124,5 +126,42 @@ end
         @test abs(result["RLTS_2"]) < 50
         @test abs(result["RLNS_1"]) < 50
         @test abs(result["VEXB_SHEAR"]) < 5
+    end
+end
+
+@testset "FINN prediction on dual numbers" begin
+    model = TurbulentTransport.load_finn_model(TEST_FINN_MODEL)
+    x_mid = (model.xbounds[:, 1] .+ model.xbounds[:, 2]) ./ 2
+    nx = length(x_mid)
+    ny = length(model.ynames)
+
+    @testset "values equal the Float64 prediction and the eltype is kept" begin
+        y = TurbulentTransport.predict_finn(model, x_mid)
+        xd = [ForwardDiff.Dual(x_mid[i], (i == 1 ? 1.0 : 0.0, i == 2 ? 1.0 : 0.0)) for i in 1:nx]
+        yd = TurbulentTransport.predict_finn(model, xd)
+        @test eltype(yd) <: ForwardDiff.Dual
+        @test ForwardDiff.value.(yd) ≈ y rtol = REGRESSION_RTOL
+
+        X = hcat(x_mid, x_mid .* 1.05)
+        Xd = ForwardDiff.Dual.(X, (1.0,))
+        Yd = TurbulentTransport.predict_finn(model, Xd)
+        @test eltype(Yd) <: ForwardDiff.Dual
+        @test ForwardDiff.value.(Yd) ≈ TurbulentTransport.predict_finn(model, X) rtol = REGRESSION_RTOL
+    end
+
+    @testset "Jacobian agrees with central finite differences" begin
+        f = x -> TurbulentTransport.predict_finn(model, x)
+        J = ForwardDiff.jacobian(f, x_mid)
+        @test size(J) == (ny, nx)
+        @test all(isfinite, J)
+        Jfd = similar(J)
+        for i in 1:nx
+            h = 1e-5 * max(abs(x_mid[i]), model.xσ[i])
+            xp = copy(x_mid); xp[i] += h
+            xm = copy(x_mid); xm[i] -= h
+            Jfd[:, i] = (f(xp) .- f(xm)) ./ (2h)
+        end
+        @test maximum(abs, J .- Jfd) <= 1e-6 * maximum(abs, J)
+        @test any(!iszero, J)
     end
 end
