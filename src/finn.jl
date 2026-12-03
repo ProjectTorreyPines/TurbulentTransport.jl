@@ -95,13 +95,13 @@ end
 #= ====================================== =#
 
 function predict_finn(model::FINNmodel, x::AbstractVector{T}) where {T<:Real}
-    xn = (Float64.(x) .- model.xm) ./ model.xσ
+    xn = (x .- model.xm) ./ model.xσ
     yn = model.fluxmodel(xn)
     return yn .* model.yσ .+ model.ym
 end
 
 function predict_finn(model::FINNmodel, x::AbstractMatrix{T}) where {T<:Real}
-    xn = (Float64.(x) .- model.xm) ./ model.xσ
+    xn = (x .- model.xm) ./ model.xσ
     yn = model.fluxmodel(xn)
     return yn .* model.yσ .+ model.ym
 end
@@ -149,7 +149,9 @@ function run_finn(dd::IMAS.dd, rho_transport::AbstractVector{<:Real};
 
     N = length(rho_transport)
     n_features = length(finn_model.xnames)
-    inputs = Matrix{Float64}(undef, n_features, N)
+    # element type follows dd, so that dual numbers propagate through the network
+    T = promote_type(Float64, typeof(input_tglfs[1].Q_LOC), eltype(sources_gB.Qe), eltype(sources_gB.Qi), eltype(sources_gB.Ge), eltype(sources_gB.Pi))
+    inputs = Matrix{T}(undef, n_features, N)
 
     for (i, rho) in enumerate(rho_transport)
         it = input_tglfs[i]
@@ -169,7 +171,7 @@ function run_finn(dd::IMAS.dd, rho_transport::AbstractVector{<:Real};
                 if TJLF.is_unset(val)
                     error("FINN input field '$xname' is unset (missing/NaN) at rho=$rho")
                 end
-                inputs[j, i] = Float64(val)
+                inputs[j, i] = val
             end
         end
     end
@@ -189,16 +191,16 @@ function run_finn(dd::IMAS.dd, rho_transport::AbstractVector{<:Real};
     output = predict_finn(finn_model, inputs)
 
     ynames_clean = [replace(yn, "OUT_" => "") for yn in finn_model.ynames]
-    result = Dict{String,Vector{Float64}}()
+    result = Dict{String,Vector{T}}()
     for (k, name) in enumerate(ynames_clean)
         result[name] = output[k, :]
     end
 
     return (
-        RLTS_1=get(result, "RLTS_1", zeros(N)),
-        RLTS_2=get(result, "RLTS_2", zeros(N)),
-        RLNS_1=get(result, "RLNS_1", zeros(N)),
-        VEXB_SHEAR=get(result, "VEXB_SHEAR", zeros(N)),
+        RLTS_1=get(result, "RLTS_1", zeros(T, N)),
+        RLTS_2=get(result, "RLTS_2", zeros(T, N)),
+        RLNS_1=get(result, "RLNS_1", zeros(T, N)),
+        VEXB_SHEAR=get(result, "VEXB_SHEAR", zeros(T, N)),
         rho=collect(rho_transport)
     )
 end
