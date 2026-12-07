@@ -892,6 +892,41 @@ function run_cgyro_interactive(rundirs::Vector{String}; gpu::Bool=true, n_mpi::I
 end
 
 """
+    cgyro_unconverged_gamma_drift(rundir::String) -> Union{Nothing,Float64}
+
+For a linear time-stepping run (not the eigensolver, which also reports "at max time") that stopped
+at MAX_TIME without meeting FREQ_TOL ("Linear terminated at max time" in out.cgyro.info), return
+how much its growth rate still moved over the last 20% of the run: (max γ - min γ) / |γ_final|
+from out.cgyro.freq. Returns `nothing` for any other run, or when the history is too short to judge.
+
+CGYRO's own frequency error (`dw`) is not used: it is often 0.01-0.3 for runs whose γ and ω already
+agree with the eigensolver, while a γ that still changes by more than itself marks a run that has
+not settled (QLGYRO comparison scan, 2026-12).
+"""
+function cgyro_unconverged_gamma_drift(rundir::String)
+    infofile = joinpath(rundir, "out.cgyro.info")
+    isfile(infofile) && occursin("terminated at max time", read(infofile, String)) || return nothing
+    freqfile = joinpath(rundir, "out.cgyro.freq")
+    timefile = joinpath(rundir, "out.cgyro.time")
+    isfile(freqfile) && isfile(timefile) || return nothing
+    g = Float64[]
+    for line in eachline(freqfile)
+        p = split(strip(line))
+        length(p) >= 2 && push!(g, parse(Float64, p[2]))
+    end
+    t = Float64[]
+    for line in eachline(timefile)
+        p = split(strip(line))
+        isempty(p) || push!(t, parse(Float64, p[1]))
+    end
+    n = min(length(g), length(t))
+    n < 10 && return nothing
+    i0 = findfirst(>=(0.8 * t[n]), view(t, 1:n))
+    seg = view(g, i0:n)
+    return (maximum(seg) - minimum(seg)) / max(abs(g[n]), eps())
+end
+
+"""
     parse_cgyro_eigenvalue(rundir::String) -> Tuple{Float64, Float64}
 
 Parse the converged growth rate and frequency from out.cgyro.freq.
@@ -1391,7 +1426,8 @@ angle) times `-sign(IPCCW)`.
 """
 function compute_qlgyro_fluxes(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYRO, state::QLGYRORunState;
                                sat_rule::Union{Int,Nothing}=nothing, alpha_zf::Union{Real,Nothing}=nothing,
-                               gbflux_path::Union{Nothing,AbstractString}=nothing)
+                               gbflux_path::Union{Nothing,AbstractString}=nothing,
+                               max_gamma_drift::Real=Inf)
     ns = input_cgyro.N_SPECIES
     nky = length(state.ky_values)
     nmodes = 1  # linear CGYRO gives dominant mode only
@@ -1414,6 +1450,9 @@ function compute_qlgyro_fluxes(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYR
     # that STRESS_TOR_i means the same as for TGLF (TGYRO maps TGLF's back with -SIGN_IT, tgyro_flux.f90).
     sign_it = ismissing(input_cgyro.IPCCW) ? 1.0 : sign(Float64(input_cgyro.IPCCW))
 
+    timestepping = ismissing(input_cgyro.EIGEN_FLAG) || input_cgyro.EIGEN_FLAG == 0  # eigen runs also end "at max time"
+    dropped = String[]   # unconverged time-stepping ky left out of the QL sum
+    dropped_iky = Int[]
     for iky in 1:nky
         ky_dir = joinpath(state.basedir, "KY_$iky")
 
@@ -1425,13 +1464,27 @@ function compute_qlgyro_fluxes(input_cgyro::InputCGYRO, input_qlgyro::InputQLGYR
         if gamma_floor >= 0.0 && gamma < gamma_floor * state.ky_values[iky]
             gamma_cgyro[iky] = 0.0
         end
+        # (off by default: zeroing one ky in the middle of the spectrum changes the SAT1 sum for all ky)
+        # time stepping that hit MAX_TIME with γ still moving by more than max_gamma_drift (relative,
+        # over the last 20% of the run): the mode is not settled, so the ky is left out of the QL sum
+        if timestepping && gamma_cgyro[iky] > 0.0
+            drift = cgyro_unconverged_gamma_drift(ky_dir)
+            if drift !== nothing && drift > max_gamma_drift
+                push!(dropped_iky, iky)
+                push!(dropped, "ky=$(round(state.ky_values[iky]; sigdigits=3)) (γ=$(round(gamma; sigdigits=3)), drift=$(round(drift; sigdigits=2)))")
+                gamma_cgyro[iky] = 0.0
+            end
+        end
         freq_cgyro[iky] = freq
+        iky in dropped_iky && continue  # leave its QL weights at zero
 
         ql_raw = parse_cgyro_qlflux(ky_dir, ns, n_field_run)
         # CGYRO convention: qlflux_ky = flux * ky
         ql_flux_cgyro[iky, :, 1:n_field_run, :] .= Float64.(ql_raw) .* state.ky_values[iky]
         ql_flux_cgyro[iky, :, :, 3] .*= -sign_it  # momentum: CGYRO φ frame → TGLF STRESS_TOR frame
     end
+    isempty(dropped) || @warn "QLGYRO $(state.basedir): $(length(dropped)) ky left out of the QL sum " *
+                              "(hit MAX_TIME with γ drift > $max_gamma_drift): $(join(dropped, ", "))"
 
     # Reorder species CGYRO [ion1..ion(N-1), e] -> TJLF [e, ion1..ion(N-1)]
     ql_flux_tjlf = zeros(Float64, nky, ns, n_field, 3)
