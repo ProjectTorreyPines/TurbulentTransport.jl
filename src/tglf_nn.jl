@@ -660,6 +660,9 @@ const _RADIAL_BLEND_VARIANTS = Dict{String,Tuple{String,String,Float64,Float64}}
     # MAST-U alone (PT + NT)
     "sat3_em_mastu_azf-1_withnegD" => ("sat3_em_mastunearedge_azf-1_withnegD", "sat3_em_mastuedge_azf-1_withnegD",
         _RADIAL_BLEND_NEAREDGE_RMIN, _RADIAL_BLEND_EDGE_RMIN),
+    # DIII-D (PT + NT), larger networks
+    "sat3_em_d3d_azf-1_withnegD_large" => ("sat3_em_d3dnearedge_azf-1_withnegD_large", "sat3_em_d3dedge_azf-1_withnegD_large",
+        _RADIAL_BLEND_NEAREDGE_RMIN, _RADIAL_BLEND_EDGE_RMIN),
 )
 
 """
