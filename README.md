@@ -173,6 +173,9 @@ negative triangularity) is blended the same way; its core net is trained on the 
 (TGYRO-sign) VEXB_SHEAR corpus, so the family is `:tgyro` throughout.
 The MAST-U-only family `sat3_em_mastu_azf-1_withnegD` (`mastunearedge` / `mastuedge`, positive and
 negative triangularity) is built the same way and is also `:tgyro` throughout.
+The DIII-D family `sat3_em_d3d_azf-1_withnegD_large` (`d3dnearedge` / `d3dedge` with the same `_large`
+suffix, positive and negative triangularity) uses larger networks and is `:tgyro` throughout; it does
+not replace `sat3_em_d3d_azf-1_withnegD` and has no GKNN correction.
 
 List what is installed with `available_models()` (TGLF-NN / GKNN model files) and
 `available_qlnn_bundles()` (QLNN bundle directories).

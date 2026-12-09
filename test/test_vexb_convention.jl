@@ -28,6 +28,8 @@ _same(a, b) = all(isapprox.(_fluxes(a), _fluxes(b); rtol=REGRESSION_RTOL))
         @test _default_vexb_convention("sat3_em_d3d_azf-1_withnegD_gknn37") === :tgyro
         @test _default_vexb_convention("sat3_em_mastuedge+nstxedge_azf-1_withnegD") === :tgyro
         @test _default_vexb_convention("sat3_em_mastu+nstx_azf-1_withnegD") === :tgyro
+        @test _default_vexb_convention("sat3_em_d3d_azf-1_withnegD_large") === :tgyro
+        @test _default_vexb_convention("sat3_em_d3d_azf-1_withnegD") === :legacy
         @test _default_vexb_convention("modeid_qlgyro_sat3_azf-1") === :tgyro
         @test _default_vexb_convention("some_future_model") === :legacy
         # every listed name is a shipped model
@@ -168,7 +170,8 @@ _same(a, b) = all(isapprox.(_fluxes(a), _fluxes(b); rtol=REGRESSION_RTOL))
              "sat3_em_d3dedge_azf-1_withnegD", "sat3_em_mastuedge+nstxedge_azf-1_withnegD",
              "sat3_em_mastunearedge+nstxnearedge_azf-1_withnegD", "sat3_em_d3d_azf-1_gknne24",
              "sat3_em_d3d_azf-1_withnegD_gknn37", "sat3_em_d3d+mastu+nstx_azf-1_gknn31", "sat3_em_d3d_azf-1_qlnn",
-             "sat3_em_d3d_azf-1_gkdb_gknn31_cgyro"]
+             "sat3_em_d3d_azf-1_gkdb_gknn31_cgyro", "sat3_em_d3d_azf-1_withnegD_large",
+             "sat3_em_d3dnearedge_azf-1_withnegD_large", "sat3_em_d3dedge_azf-1_withnegD_large"]
         end
         for name in names
             startswith(name, "finn") && continue

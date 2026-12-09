@@ -376,6 +376,10 @@ const _VEXB_TGYRO_MODELS = Set{String}([
     "sat3_em_mastu_azf-1_withnegD",
     "sat3_em_mastuedge_azf-1_withnegD",
     "sat3_em_mastunearedge_azf-1_withnegD",
+    # DIII-D core / near-edge / edge nets (larger networks)
+    "sat3_em_d3d_azf-1_withnegD_large",
+    "sat3_em_d3dedge_azf-1_withnegD_large",
+    "sat3_em_d3dnearedge_azf-1_withnegD_large",
 ])
 
 const _VEXB_CONVENTIONS = (:tgyro, :legacy)
