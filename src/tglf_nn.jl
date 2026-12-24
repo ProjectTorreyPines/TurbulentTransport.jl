@@ -37,6 +37,22 @@ struct TGLFNNmodel <: TGLFmodel
     # (see `_default_vexb_convention`). Serialized when present; defaulted from the
     # model file name when loading older BSONs.
     vexb_convention::Symbol
+    # Outputs computed from other outputs instead of predicted by the network, e.g. the
+    # main-ion particle flux from ambipolarity, `OUT_G_ion1 = OUT_G_elec - 6 OUT_G_ion2`.
+    # Serialized as a list of Dicts ("name", "sources", "coefficients"); empty for older
+    # files. When present, `ynames` lists every output while `ym`/`yσ`/`yscale` refer to
+    # the network outputs (`ynames` without the derived ones, same order).
+    # A term may carry input factors ("factors": one list of input names per term), e.g.
+    # `OUT_G_ion1 = OUT_G_elec - 5 OUT_G_ion2 - ZS_4 OUT_G_ion3` with the charge ZS_4 a model input.
+    derived_outputs::Vector{Dict{String,Any}}
+    # Outputs the network predicts per unit of an input, e.g. the particle flux of a trace
+    # impurity per unit of its density fraction. Serialized as a list of Dicts ("name",
+    # "divisor"); empty for older files. The input is multiplied back, so the model returns
+    # the flux itself under its own name.
+    output_divisors::Vector{Dict{String,Any}}
+    # per output: [(network row, coefficient, input rows multiplied in)] (not serialized;
+    # built from derived_outputs and output_divisors)
+    _derived_map::Vector{Vector{Tuple{Int,Float64,Vector{Int}}}}
 
     # Pre-initialized PooledChain for zero-allocation inference (not serialized)
     _pooled_chain::PooledChain
@@ -167,7 +183,7 @@ PooledChain(model::TGLFNNmodel) = PooledChain(poolify(model.fluxmodel))
 function mod2dict(model::TGLFNNmodel)
     savedict = Dict()
     for name in fieldnames(TGLFNNmodel)
-        name === :_pooled_chain && continue  # Skip cache field (not serialized)
+        (name === :_pooled_chain || name === :_derived_map) && continue  # caches (not serialized)
         value = getproperty(model, name)
         savedict[name] = value
     end
@@ -218,6 +234,14 @@ function dict2mod(savedict::AbstractDict; model_basename::AbstractString="")
             else
                 push!(args, _default_vexb_convention(model_basename))
             end
+        elseif name === :derived_outputs
+            # optional key; absent = every output is predicted
+            push!(args, haskey(savedict, name) ? Dict{String,Any}[Dict{String,Any}(d) for d in savedict[name]] : Dict{String,Any}[])
+        elseif name === :output_divisors
+            # optional key; absent = no output is predicted per unit of an input
+            push!(args, haskey(savedict, name) ? Dict{String,Any}[Dict{String,Any}(d) for d in savedict[name]] : Dict{String,Any}[])
+        elseif name === :_derived_map
+            push!(args, _derived_map(savedict[:ynames], args[end-1], savedict[:xnames], args[end]))
         elseif name === :_pooled_chain
             push!(args, PooledChain(poolify(savedict[:fluxmodel])))
         else
@@ -232,6 +256,96 @@ function dict2ens(dict::Dict; model_basename::AbstractString="")
     # deterministic. Dict iteration order depends on the hash implementation and changed
     # between Julia 1.12 and 1.13, which silently reordered members and broke regression pins.
     return TGLFNNensemble([dict2mod(dict[k]; model_basename) for k in sort!(collect(keys(dict)))])
+end
+
+"""
+    _derived_map(ynames, derived_outputs, xnames, output_divisors)
+
+For each output, the network rows that make it, each with its coefficient and the rows of
+the (raw) inputs multiplied in: `[(row, 1.0, [])]` for a predicted output, the formula's
+terms for a derived one. A source predicted per unit of an input brings that input along.
+"""
+function _derived_map(ynames, derived_outputs, xnames=String[], output_divisors=Dict{String,Any}[])
+    dn = [String(d["name"]) for d in derived_outputs]
+    net = [String(n) for n in ynames if !(n in dn)]
+    function input_row(name)
+        k = findfirst(x -> x == name || x == name * log_suffix, xnames)
+        k === nothing && error("input $name used by the outputs of the model is not one of its inputs $xnames")
+        return k
+    end
+    function divisor_rows(src)
+        k = findfirst(d -> String(d["name"]) == src, output_divisors)
+        return k === nothing ? Int[] : Int[input_row(String(output_divisors[k]["divisor"]))]
+    end
+    return map(ynames) do n
+        k = findfirst(==(n), dn)
+        if k === nothing
+            [(findfirst(==(n), net), 1.0, divisor_rows(String(n)))]
+        else
+            d = derived_outputs[k]
+            any(o -> String(o["name"]) == n, output_divisors) && error("derived output $n cannot also be predicted per unit of an input")
+            factors = haskey(d, "factors") ? d["factors"] : [String[] for _ in d["sources"]]
+            map(zip(d["sources"], d["coefficients"], factors)) do (src, c, fac)
+                k = findfirst(==(String(src)), net)
+                k === nothing && error("derived output $n: source $src is not a network output of $ynames")
+                (k, Float64(c), vcat(Int[input_row(String(f)) for f in fac], divisor_rows(String(src))))
+            end
+        end
+    end
+end
+
+# true when the outputs are not simply the denormalized network outputs
+_has_output_map(fluxmodel) = !isempty(fluxmodel.derived_outputs) || !isempty(fluxmodel.output_divisors)
+
+# Denormalize network outputs: y * yσ + ym, then yscale * sinh(.) for models with a `yscale`
+function _denormalize_outputs!(y::AbstractMatrix, fluxmodel)
+    ys = fluxmodel.yscale
+    @inbounds for i in 1:size(y, 1)
+        ym_i = fluxmodel.ym[i]
+        yσ_i = fluxmodel.yσ[i]
+        if isempty(ys)
+            for j in 1:size(y, 2)
+                y[i, j] = y[i, j] * yσ_i + ym_i
+            end
+        else
+            ys_i = ys[i]
+            for j in 1:size(y, 2)
+                y[i, j] = ys_i * sinh(y[i, j] * yσ_i + ym_i)
+            end
+        end
+    end
+    return y
+end
+
+# All outputs from the denormalized network outputs `ny` (rows = network outputs) and the
+# raw model inputs `x` (as passed to `flux_array!`, before log10 and normalization)
+function _fill_derived!(out_y::AbstractMatrix{T}, ny::AbstractMatrix, dmap, x::AbstractMatrix) where {T}
+    @inbounds for (i, terms) in enumerate(dmap), j in 1:size(ny, 2)
+        acc = zero(T)
+        for (k, c, rows) in terms
+            t = c * ny[k, j]
+            for r in rows
+                t *= x[r, j]
+            end
+            acc += t
+        end
+        out_y[i, j] = acc
+    end
+    return out_y
+end
+function _fill_derived!(out_y::AbstractVector{T}, ny::AbstractVector, dmap, x::AbstractVector) where {T}
+    @inbounds for (i, terms) in enumerate(dmap)
+        acc = zero(T)
+        for (k, c, rows) in terms
+            t = c * ny[k]
+            for r in rows
+                t *= x[r]
+            end
+            acc += t
+        end
+        out_y[i] = acc
+    end
+    return out_y
 end
 
 function loadmodel(filename::AbstractString)
@@ -339,6 +453,16 @@ Processes `[N_features, M_samples]` matrix through the model and writes results 
         end
     end
 
+    # Models with derived or per-input outputs: the network fills a pooled buffer of its own
+    # outputs; inputs are multiplied back and derived outputs formed per sample in physical units.
+    if _has_output_map(fluxmodel)
+        fidelity == :TGLFNN || error("fidelity=$fidelity is not supported for models with derived or per-input outputs")
+        ny = acquire!(pool, T, length(fluxmodel.ym), M)
+        fluxmodel._pooled_chain(ny, xx)
+        _denormalize_outputs!(ny, fluxmodel)
+        return _fill_derived!(out_y, ny, fluxmodel._derived_map, x)
+    end
+
     # Forward pass through neural network (zero allocation via pooled layers)
     fluxmodel._pooled_chain(out_y, xx)
 
@@ -412,6 +536,16 @@ Processes one input vector through the model and writes results to `out_y`.
 
     # Normalize inputs: (xx - mean) / std
     @. xx = (xx - fluxmodel.xm) / fluxmodel.xσ
+
+    # Models with derived outputs (see the batched method)
+    if _has_output_map(fluxmodel)
+        fidelity == :TGLFNN || error("fidelity=$fidelity is not supported for models with derived or per-input outputs")
+        ny = acquire!(pool, T, length(fluxmodel.ym))
+        fluxmodel._pooled_chain(ny, xx)
+        @. ny = ny * fluxmodel.yσ + fluxmodel.ym
+        isempty(fluxmodel.yscale) || (@. ny = fluxmodel.yscale * sinh(ny))
+        return _fill_derived!(out_y, ny, fluxmodel._derived_map, x)
+    end
 
     # Forward pass through neural network (zero allocation via pooled layers)
     fluxmodel._pooled_chain(out_y, xx)

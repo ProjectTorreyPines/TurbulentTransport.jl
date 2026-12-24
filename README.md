@@ -145,6 +145,21 @@ Dictionary inputs are flipped only when a `"SIGN_BT"` entry is supplied.
 Some models carry a per-output `yscale` vector; the matching inverse transform is applied
 inside `flux_array`, so no caller-side action is needed. Models without the key are unchanged.
 
+### Derived and per-input outputs
+
+A model file may declare outputs that the network does not predict directly:
+
+- `derived_outputs`: an output formed from other outputs, as a list of entries with `name`, `sources`,
+  `coefficients` and, optionally, `factors` (model inputs multiplied into each term). For example the
+  main-ion particle flux can be formed from the electron and impurity particle fluxes, so that the
+  particle fluxes are ambipolar by construction.
+- `output_divisors`: an output that the network predicts per unit of a model input (entries with `name`
+  and `divisor`). The input is multiplied back, so the model returns the flux itself.
+
+Both keys are optional; files without them behave as before. `ynames` then lists every output, while
+the output normalization refers to the outputs the network predicts. Such models are evaluated with
+`fidelity=:TGLFNN`.
+
 ### Model naming and discovery
 
 Trained TGLF-NN / GKNN models follow the convention
